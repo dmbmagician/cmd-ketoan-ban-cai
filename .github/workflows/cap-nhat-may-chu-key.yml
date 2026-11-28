@@ -4,6 +4,8 @@
 # Bấm: Actions → "Cập nhật máy chủ key" → Run workflow → gõ số bản CMD có mã máy chủ cần triển khai + CAP-NHAT → Run. Lấy mã máy chủ ĐÚNG commit của
 # bản dựng CI đã đạt của số bản đó (NGUON_TOKEN chỉ đọc), test máy chủ, rồi tools/cmd-license-tools/deploy-server.mjs (tìm D1, schema, triển khai, kiểm).
 # Mã truy cập Cloudflare chỉ đưa cho bước cuối. Không đổi khóa / biến bí mật của máy chủ (đặt một lần bằng setup-cloudflare.mjs).
+# 2.11.2 (chủ 23/11/2026, MAY-CHU-KEY-COMMIT-THANG): Actions kho mã nguồn hết lượt → không dựng được bản CI → ô commit_thang: mã commit ĐẦY ĐỦ 40 ký tự của kho mã
+# nguồn, triển khai thẳng commit đó (bỏ bước tìm bản dựng); vẫn lấy mã bằng mã chỉ đọc, test máy chủ trước; số bản ở app/package.json của commit phải đúng ô ban.
 name: Cập nhật máy chủ key
 
 on:
@@ -19,6 +21,10 @@ on:
         type: string
       commit:
         description: 'Mã commit 7 ký tự — chỉ cần khi có nhiều bản dựng cùng số bản'
+        required: false
+        type: string
+      commit_thang:
+        description: 'CHỈ khi KHÔNG có bản dựng CI (Actions kho mã nguồn hết lượt): mã commit ĐẦY ĐỦ 40 ký tự — triển khai thẳng commit đó (vẫn test máy chủ trước)'
         required: false
         type: string
 
@@ -45,20 +51,34 @@ jobs:
         run: curl -fsSL --retry 3 -o "$RUNNER_TEMP/phat-hanh.mjs" "https://raw.githubusercontent.com/$GITHUB_REPOSITORY/$GITHUB_SHA/.github/cmd/phat-hanh.mjs"
       - name: Tìm commit của bản dựng
         id: tim
+        if: ${{ inputs.commit_thang == '' }}
         env:
           NGUON_TOKEN: ${{ secrets.NGUON_TOKEN }}
           BAN: ${{ inputs.ban }}
           COMMIT: ${{ inputs.commit }}
         run: node "$RUNNER_TEMP/phat-hanh.mjs" tim
+      - name: Commit gõ thẳng (không có bản dựng CI)
+        id: thang
+        if: ${{ inputs.commit_thang != '' }}
+        env:
+          C: ${{ inputs.commit_thang }}
+        run: |
+          case "$C" in *[!0-9a-f]*) echo "::error::Mã commit chỉ gồm chữ số 0-9 và chữ thường a-f."; exit 1;; esac
+          if [ ${#C} -ne 40 ]; then echo "::error::Cần mã commit ĐẦY ĐỦ 40 ký tự (không phải 7 ký tự)."; exit 1; fi
+          echo "::warning::Triển khai thẳng commit $C — không qua bản dựng CI (vẫn test máy chủ trước khi triển khai)."
+          echo "sha=$C" >> "$GITHUB_OUTPUT"
       - name: Lấy mã máy chủ (kho mã nguồn, đúng commit)
         env:
           NGUON_TOKEN: ${{ secrets.NGUON_TOKEN }}
-          SHA: ${{ steps.tim.outputs.sha }}
+          SHA: ${{ steps.tim.outputs.sha || steps.thang.outputs.sha }}
+          BAN: ${{ inputs.ban }}
         run: |
           case "$SHA" in *[!0-9a-f]*|'') echo "::error::Không có commit"; exit 1;; esac
           git init -q src
           git -C src -c http.extraheader="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$NGUON_TOKEN" | base64 -w0)" fetch -q --depth 1 https://github.com/dmbmagician/CMD-PHAN-MEM-KE-TOAN "$SHA"
           git -C src checkout -q FETCH_HEAD
+          V=$(node -p "require('./src/app/package.json').version")
+          if [ "$V" != "$BAN" ]; then echo "::error::Commit ${SHA:0:7} là bản $V, không phải bản $BAN — không cập nhật."; exit 1; fi
       - name: Cài thư viện máy chủ (theo package-lock, không chạy lệnh cài)
         working-directory: src/server/cmd-key-server
         run: npm ci --ignore-scripts --no-audit --no-fund
